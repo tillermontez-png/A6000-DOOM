@@ -96,7 +96,56 @@ d = mark(
     """,
     10,
 )
+
+# ---- Build #11: D_BindVariables body (crash is inside this function)
+d = mark(
+    d,
+    "void D_BindVariables(void)",
+    "B",
+    """
+    M_ApplyPlatformDefaults I_BindVideoVariables I_BindJoystickVariables
+    I_BindSoundVariables M_BindBaseControls M_BindWeaponControls
+    M_BindMapControls M_BindMenuControls M_BindChatControls NET_BindVariables
+    M_BindVariable M_snprintf
+    """,
+    22,
+)
 write("d_main.c", d)
+
+# ---- Build #11: joystick nested bindings (prime suspect)
+j = read("i_joystick.c")
+j = mark(
+    j,
+    "void I_BindJoystickVariables(void)",
+    "J",
+    "M_BindVariable M_snprintf",
+    10,
+)
+write("i_joystick.c", j)
+
+# ---- Build #11: log every config binding BY NAME (pinpoints the exact variable)
+c = read("m_config.c")
+anchor = "    variable = GetDefaultForName(name);"
+try:
+    start = c.index("void M_BindVariable(char *name, void *location)\n{")
+    end = c.index("\n}", start)
+    body = c[start:end]
+    if body.count(anchor) != 1:
+        print("WARN: M_BindVariable anchor mismatch (skipped)")
+    else:
+        body = body.replace(
+            anchor,
+            '    dc_trace("> C:lookup");\n'
+            '    dc_trace(name ? name : "NULL CONFIG NAME");\n'
+            + anchor + '\n'
+            '    dc_trace("< C:lookup");',
+            1,
+        )
+        c = c[:start] + body + c[end:]
+        write("m_config.c", c)
+        print("C: config lookup tracing inserted")
+except ValueError:
+    print("WARN: M_BindVariable signature missing (skipped)")
 
 # ---- I_Error capture (critical: the "crash" may be a clean I_Error+exit)
 i = read("i_system.c")
@@ -124,4 +173,4 @@ except ValueError:
     print("WARN: could not locate I_Error anchor; i_system.c left unpatched")
     sys.exit(1)
 
-print("DoomCam build 10 instrumentation complete")
+print("DoomCam build 11 instrumentation complete")
