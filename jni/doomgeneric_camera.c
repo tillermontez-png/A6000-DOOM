@@ -21,34 +21,27 @@
 
 #include "doomgeneric/doomgeneric.h"
 
-// ---- native trace (no stdio, no signals) -----------------------------------
-// The camera firmware has no logcat/tombstones. We trace startup with ONLY raw
-// syscalls (open/write) to an 8.3-safe filename (NTRACE.TXT) so it is actually
-// creatable on the card's FAT short-name path. No FILE*/stdout is touched.
-static int trace_fd = -1;
+// ---- native trace (STDIO only) ---------------------------------------------
+// This stripped Sony bionic does NOT export the raw POSIX syscall wrappers
+// open()/read()/write()/close() as dynamic symbols, so importing them made the
+// .so fail to load (dlopen "cannot locate 'open'"). We therefore trace using
+// ONLY stdio (fopen/fprintf/fflush) -- exported and load-safe -- to the 8.3-safe
+// filename NTRACE.TXT. Unbuffered so nothing is lost if the engine crashes.
+static FILE *g_trace = NULL;
 
 static void trace_init(void)
 {
-    trace_fd = open("/mnt/sdcard/NTRACE.TXT", O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (trace_fd < 0)
-        trace_fd = open("/data/data/com.doomcam/NTRACE.TXT", O_WRONLY | O_CREAT | O_APPEND, 0600);
+    g_trace = fopen("/mnt/sdcard/NTRACE.TXT", "a");
+    if (!g_trace) g_trace = fopen("/data/data/com.doomcam/NTRACE.TXT", "a");
+    if (g_trace) setvbuf(g_trace, NULL, _IONBF, 0);
 }
 
-static void trace_write(const char *s, unsigned int n)
+static void trace_s(const char *s)
 {
-    int saved = errno;
-    if (trace_fd >= 0) {
-        while (n > 0) {
-            ssize_t r = write(trace_fd, s, n);
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) break;
-            s += r; n -= (unsigned int)r;
-        }
-    }
-    errno = saved;
+    if (g_trace) { fprintf(g_trace, "%s\n", s); fflush(g_trace); }
 }
 
-#define TRACE(s) trace_write(s "\n", sizeof(s "\n") - 1)
+#define TRACE(s) trace_s(s)
 
 #define TAG "doomcam"
 
@@ -141,7 +134,6 @@ JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
     const char *work = (*env)->GetStringUTFChars(env, jWork, NULL);
     if (!work) { TRACE("N02 WORK JNI null"); (*env)->ReleaseStringUTFChars(env, jIwad, iwad); return; }
     TRACE("N02 WORK ok");
-    char path[512];
 
     // Doom writes default.cfg and savegames relative to $HOME / cwd.
     if (setenv("HOME", work, 1) != 0) TRACE("N03 setenv failed");
@@ -149,22 +141,11 @@ JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
     if (chdir(work) != 0) TRACE("N04 chdir failed");
     TRACE("N04 chdir done");
 
-    // Redirect Doom's stdout/stderr to DOOMOUT.TXT at the FILE-DESCRIPTOR level
-    // (dup2) WITHOUT touching the stdout FILE* -- freopen(stdout) crashed on this
-    // firmware's bionic (suspected __sF layout mismatch). This still captures
-    // Doom's own init prints and any I_Error text.
-    snprintf(path, sizeof(path), "%s/DOOMOUT.TXT", work);
-    {
-        int ofd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (ofd >= 0) {
-            if (ofd != 1) dup2(ofd, 1);
-            if (ofd != 2) dup2(ofd, 2);
-            if (ofd > 2) close(ofd);
-            TRACE("N05 stdout/stderr fd redirected");
-        } else {
-            TRACE("N05 open DOOMOUT failed");
-        }
-    }
+    // NOTE: stdout/stderr redirection is SKIPPED. freopen(stdout) crashed this
+    // firmware's bionic, and the fd-level dup2 needs open() which this libc does
+    // not export (it makes the .so fail to load). Doom's own prints go to the
+    // default stdout (/dev/null on Android); we rely on our stdio NTRACE markers.
+    TRACE("N05 stdout redirect skipped");
 
     // argv must outlive this call: doomgeneric keeps the pointers in myargv.
     static char *argv[5];
