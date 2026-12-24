@@ -17,8 +17,80 @@
 #include <unistd.h>
 
 #include <fcntl.h>
+#include <signal.h>
+#include <ucontext.h>
 
 #include "doomgeneric/doomgeneric.h"
+
+// ---- crash diagnostics -----------------------------------------------------
+// The camera firmware has no logcat/tombstones, and the engine crashes hard
+// inside init with no readable trace. These helpers use ONLY raw syscalls
+// (open/write) -- never stdio -- so they stay valid even if stdout's FILE* is
+// corrupt (a suspected cross-firmware bionic __sF layout mismatch). Everything
+// is appended to /mnt/sdcard/DOOMTRACE.TXT, readable over Mass Storage.
+#define TRACE_PATH "/mnt/sdcard/DOOMTRACE.TXT"
+
+static void craw(const char *msg)
+{
+    int fd = open(TRACE_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    size_t n = 0; while (msg[n]) n++;
+    write(fd, msg, n);
+    write(fd, "\n", 1);
+    close(fd);
+}
+
+static void craw_hex(const char *label, unsigned long v)
+{
+    char buf[64]; int i = 0;
+    while (label[i] && i < 40) { buf[i] = label[i]; i++; }
+    buf[i++] = '0'; buf[i++] = 'x';
+    const char *hx = "0123456789abcdef";
+    for (int s = 28; s >= 0; s -= 4) buf[i++] = hx[(v >> s) & 0xf];
+    buf[i] = 0;
+    craw(buf);
+}
+
+static void crash_handler(int sig, siginfo_t *si, void *uc)
+{
+    craw("=== CRASH ===");
+    craw_hex("signal=", (unsigned long)sig);
+    craw_hex("fault_addr=", (unsigned long)(si ? si->si_addr : 0));
+    ucontext_t *u = (ucontext_t *)uc;
+    if (u) {
+        craw_hex("pc=", (unsigned long)u->uc_mcontext.arm_pc);
+        craw_hex("lr=", (unsigned long)u->uc_mcontext.arm_lr);
+        craw_hex("sp=", (unsigned long)u->uc_mcontext.arm_sp);
+    }
+    // dump /proc/self/maps so pc can be mapped back to libdoomcam.so + offset
+    int mf = open("/proc/self/maps", O_RDONLY);
+    if (mf >= 0) {
+        int tf = open(TRACE_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (tf >= 0) {
+            char b[1024]; int r;
+            craw("--- maps ---");
+            while ((r = read(mf, b, sizeof(b))) > 0) write(tf, b, r);
+            close(tf);
+        }
+        close(mf);
+    }
+    _exit(42);
+}
+
+static void install_crash_handler(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS,  &sa, NULL);
+    sigaction(SIGILL,  &sa, NULL);
+    sigaction(SIGABRT, &sa, NULL);
+}
+
+#define TAG "doomcam"
 
 // ---- bionic compat ---------------------------------------------------------
 // The A7S (Android 2.3) bionic libc does not export atof(); without it
@@ -100,19 +172,26 @@ int DG_GetKey(int *pressed, unsigned char *key)
 JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
                                            jstring jIwad, jstring jWork)
 {
+    craw("nativeCreate: enter");
+    install_crash_handler();
+    craw("nativeCreate: handler installed");
+
     const char *iwad = (*env)->GetStringUTFChars(env, jIwad, NULL);
     const char *work = (*env)->GetStringUTFChars(env, jWork, NULL);
     char path[512];
+    craw("nativeCreate: got strings");
 
     // Doom writes default.cfg and savegames relative to $HOME / cwd.
     setenv("HOME", work, 1);
     if (chdir(work) != 0) LOGE("chdir(%s) failed", work);
+    craw("nativeCreate: setenv+chdir done");
 
     // Doom talks to stdout/stderr, which Android discards -- including the
     // I_Error message that precedes exit(-1). Point both at a file on the card
     // so failures leave a readable trace. Unbuffered, so nothing is lost when
     // Doom calls exit() from inside I_Error.
     snprintf(path, sizeof(path), "%s/DOOMOUT.TXT", work);
+    craw("nativeCreate: before freopen(stdout)");
     if (freopen(path, "w", stdout) != NULL) {
         setvbuf(stdout, NULL, _IONBF, 0);
         dup2(fileno(stdout), 2);          /* stderr -> same file */
@@ -120,6 +199,7 @@ JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
     } else {
         LOGE("could not open %s", path);
     }
+    craw("nativeCreate: after freopen(stdout)");
     atexit(on_doom_exit);
 
     // argv must outlive this call: doomgeneric keeps the pointers in myargv.
@@ -130,9 +210,11 @@ JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
     argv[3] = strdup("-nomusic");   // harmless; there is no music backend anyway
     argv[4] = NULL;
 
+    craw("nativeCreate: before doomgeneric_Create");
     LOGI("doomgeneric_Create iwad=%s cwd=%s", iwad, work);
     doomgeneric_Create(4, argv);
     LOGI("doomgeneric_Create returned");
+    craw("nativeCreate: after doomgeneric_Create (OK!)");
 
     (*env)->ReleaseStringUTFChars(env, jIwad, iwad);
     (*env)->ReleaseStringUTFChars(env, jWork, work);
