@@ -35,11 +35,19 @@ mkdir -p "$TC/platform"
 fetch https://raw.githubusercontent.com/Sable/android-platforms/master/android-28/android.jar \
       "$TC/platform/android.jar"
 
-# ---- 4. doomgeneric sources, straight into jni/ so ndk-build sees them
+# ---- 4. doomgeneric sources (PINNED commit) + build-#10 diagnostic patch
+# Pinned so the instrumentation in patch_trace.py (verified against this commit)
+# matches the sources. Build #9 pinned the crash to inside D_DoomMain; this patch
+# wraps every init call with enter/exit markers and hooks I_Error.
+DG_REV=e257a09527062bfb986b6e5e0780839b6cbd5b71
 if [ ! -d jni/doomgeneric ]; then
-  echo ">> cloning doomgeneric"
-  git clone --depth 1 https://github.com/ozkl/doomgeneric.git "$TC/doomgeneric-src"
+  echo ">> cloning doomgeneric @ $DG_REV"
+  rm -rf "$TC/doomgeneric-src"
+  git clone https://github.com/ozkl/doomgeneric.git "$TC/doomgeneric-src"
+  git -C "$TC/doomgeneric-src" checkout "$DG_REV"
   cp -r "$TC/doomgeneric-src/doomgeneric" jni/doomgeneric
+  echo ">> applying diagnostic instrumentation (patch_trace.py)"
+  python3 patch_trace.py
 fi
 
 # ---- 5. Sony-PMCA-RE + its python venv

@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+# Build #10 diagnostic instrumentation for doomgeneric (pinned commit).
+# The crash is INSIDE D_DoomMain (build #9 pinned it: last marker was G02,
+# i.e. doomgeneric_Create reached D_DoomMain and never returned). This script
+# wraps each top-level call in doomgeneric_Create / D_DoomMain / D_DoomLoop with
+# dc_trace("> TAG") / dc_trace("< TAG") so the last marker on the card tells us
+# the exact stage that dies, and hooks I_Error() to capture its message (Doom's
+# I_Error ends in exit(-1), which looks like a crash on this camera).
+#
+# dc_trace lives in doomgeneric_camera.c (external linkage, routed through Java).
+# Count mismatches are WARNINGS, not errors: upstream may drift from the counts
+# verified by Astra, but the markers that DO match still help, and a partial
+# instrument is far better than a failed build.
+from pathlib import Path
+import re
+import sys
+
+root = Path("jni/doomgeneric")
+
+decl = "extern void dc_trace(const char *s);\n"
+
+
+def read(name):
+    return (root / name).read_text(encoding="utf-8", errors="replace")
+
+
+def write(name, source):
+    (root / name).write_text(decl + source, encoding="utf-8")
+
+
+def mark(source, signature, prefix, names, expected):
+    try:
+        a = source.index(signature + "\n{")
+    except ValueError:
+        print("WARN: signature not found: %r (skipped)" % signature)
+        return source
+    b = source.index("\n}", a)
+
+    pattern = (
+        r"(?m)^[ \t]*(?:\w+ = )?("
+        + "|".join(names.split())
+        + r")[ \t]*\(.*\);[ \t]*(?=//|$)"
+    )
+
+    def wrap(m):
+        line = source.count("\n", 0, a + m.start()) + 1
+        tag = "%s:%d %s" % (prefix, line, m.group(1))
+        return ('{ dc_trace("> ' + tag + '"); '
+                + m.group(0).strip()
+                + ' dc_trace("< ' + tag + '"); }')
+
+    body, count = re.subn(pattern, wrap, source[a:b])
+    if count != expected:
+        print("WARN: %s expected %d, got %d (continuing)" % (signature, expected, count))
+    else:
+        print("%s: instrumented %d calls" % (prefix, count))
+    return source[:a] + body + source[b:]
+
+
+# ---- doomgeneric_Create
+g = read("doomgeneric.c")
+g = mark(
+    g,
+    "void doomgeneric_Create(int argc, char **argv)",
+    "G",
+    "M_FindResponseFile malloc DG_Init D_DoomMain",
+    4,
+)
+write("doomgeneric.c", g)
+
+# ---- D_DoomMain + D_DoomLoop
+d = read("d_main.c")
+d = mark(
+    d,
+    "void D_DoomMain (void)",
+    "D",
+    """
+    I_AtExit I_PrintBanner DEH_printf Z_Init M_CheckParm I_DisplayFPSDots
+    M_SetConfigDir V_Init M_SetConfigFilenames D_BindVariables M_LoadDefaults
+    D_FindIWAD D_AddFile W_CheckCorrectIWAD D_IdentifyVersion InitGameVersion
+    W_ParseCommandLine W_GenerateHashTable D_SetGameDescription M_GetSaveGameDir
+    I_PrintStartupBanner PrintDehackedBanners I_CheckIsScreensaver I_InitTimer
+    I_InitJoystick I_InitSound I_InitMusic D_ConnectNetGame M_Init R_Init P_Init
+    S_Init D_CheckNetGame PrintGameVersion HU_Init ST_Init D_StartTitle D_DoomLoop
+    """,
+    63,
+)
+d = mark(
+    d,
+    "void D_DoomLoop (void)",
+    "L",
+    """
+    TryRunTics I_SetWindowTitle I_GraphicsCheckCommandLine I_SetGrabMouseCallback
+    I_InitGraphics I_EnableLoadingDisk V_RestoreBuffer R_ExecuteSetViewSize
+    D_StartGameLoop doomgeneric_Tick
+    """,
+    10,
+)
+write("d_main.c", d)
+
+# ---- I_Error capture (critical: the "crash" may be a clean I_Error+exit)
+i = read("i_system.c")
+try:
+    start = i.index("void I_Error (char *error, ...)")
+    anchor = "    if (already_quitting)"
+    pos = i.index(anchor, start)
+    hook = (
+        '\n    dc_trace("!!! I_ERROR ENTER");\n'
+        '    {\n'
+        '        char dc_msg[512];\n'
+        '        va_list dc_args;\n'
+        '        va_start(dc_args, error);\n'
+        '        vsnprintf(dc_msg, sizeof(dc_msg), error, dc_args);\n'
+        '        va_end(dc_args);\n'
+        '        dc_msg[sizeof(dc_msg) - 1] = 0;\n'
+        '        dc_trace(dc_msg);\n'
+        '        dc_trace("!!! I_ERROR MESSAGE SAVED");\n'
+        '    }\n'
+    )
+    i = i[:pos] + hook + i[pos:]
+    write("i_system.c", i)
+    print("i_system.c: I_Error hook inserted")
+except ValueError:
+    print("WARN: could not locate I_Error anchor; i_system.c left unpatched")
+    sys.exit(1)
+
+print("DoomCam build 10 instrumentation complete")
