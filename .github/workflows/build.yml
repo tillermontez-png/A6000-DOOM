@@ -1,0 +1,32 @@
+name: Build DoomCam APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup toolchain (NDK r16b, build-tools, doomgeneric)
+        run: bash setup.sh
+
+      - name: Build APK
+        run: bash build.sh
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DoomCam-apk
+          path: DoomCam.apk
+          if-no-files-found: error
