@@ -89,7 +89,7 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
     private final SparseArray<Runnable> pendingRelease = new SparseArray<Runnable>();
     private int weapon = 1;
 
-    private File logFile;
+    private static File logFile;   // static so native dc_trace -> nativeLog -> log can reach it
     private boolean exiting = false;
     private volatile int clearFrames = 8;   // SurfaceView rotates 2-3 buffers
 
@@ -163,15 +163,27 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
     // adb goes away when you leave OpenMemories: Tweak, so everything also
     // lands in DOOMLOG.TXT on the card. Read it in Mass Storage mode.
 
-    private void log(String msg) {
+    private static synchronized void log(String msg) {
         Log.i(TAG, msg);
-        if (logFile == null) return;
+        File file = logFile;
+        if (file == null) return;
+        FileWriter w = null;
         try {
-            FileWriter w = new FileWriter(logFile, true);
+            w = new FileWriter(file, true);
             w.write(msg);
             w.write("\n");
-            w.close();
-        } catch (Throwable ignored) { }
+            w.flush();
+        } catch (Throwable ignored) {
+        } finally {
+            if (w != null) { try { w.close(); } catch (Throwable ignored) { } }
+        }
+    }
+
+    // Called from native dc_trace via JNI (build #9 trace channel). Native
+    // libc fopen-for-write does nothing on this camera, but Java file I/O to
+    // the card works, so native markers are routed through here.
+    public static void nativeLog(String s) {
+        log(s);
     }
 
     private void log(String msg, Throwable t) {
@@ -314,6 +326,7 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
                 fail("Native library failed to load:\n" + loadError);
                 return;
             }
+            nativeLog("J0 BUILD 9 Java nativeLog OK");
             log("J1 calling nativeCreate");
             nativeCreate(wad.getAbsolutePath(), work.getAbsolutePath());
             log("J2 nativeCreate returned, entering loop");
