@@ -21,27 +21,49 @@
 
 #include "doomgeneric/doomgeneric.h"
 
-// ---- native trace (STDIO only) ---------------------------------------------
+// ---- native trace (STDIO only, INTERNAL /data) -----------------------------
 // This stripped Sony bionic does NOT export the raw POSIX syscall wrappers
 // open()/read()/write()/close() as dynamic symbols, so importing them made the
-// .so fail to load (dlopen "cannot locate 'open'"). We therefore trace using
-// ONLY stdio (fopen/fprintf/fflush) -- exported and load-safe -- to the 8.3-safe
-// filename NTRACE.TXT. Unbuffered so nothing is lost if the engine crashes.
-static FILE *g_trace = NULL;
+// .so fail to load. We trace using ONLY stdio (fopen/fprintf/fflush/fclose),
+// which IS exported and load-safe.
+//
+// Build #7 traced to the SD card and the file stayed empty even though the
+// engine reached nativeCreate: the card is a FUSE mount, so stdio data that
+// fflush reports as written is lost when the process crashes before the fuse
+// daemon syncs it. Build #8 therefore traces to the INTERNAL app data dir
+// (/data, a real ext partition) which survives a hard crash, and OPENS + CLOSES
+// the file on every line so each marker is durably on disk. Name is 8.3-safe.
+#define DC_TRACE_PRIMARY  "/data/data/com.doomcam/NTR8.TXT"
+#define DC_TRACE_FALLBACK "/mnt/sdcard/NTR8.TXT"
+
+static int dc_first = 1;
+
+/* External linkage so instrumented doomgeneric sources can call it (build #9). */
+void dc_trace(const char *s)
+{
+    int saved_errno = errno;
+    FILE *f = fopen(DC_TRACE_PRIMARY, dc_first ? "w" : "a");
+    if (!f) f = fopen(DC_TRACE_FALLBACK, dc_first ? "w" : "a");
+    if (!f) {
+        __android_log_print(ANDROID_LOG_ERROR, "doomcam",
+                            "TRACE fopen failed errno=%d marker=%s", errno, s);
+        errno = saved_errno;
+        return;
+    }
+    dc_first = 0;
+    fprintf(f, "%s\n", s);
+    fflush(f);
+    fclose(f);
+    errno = saved_errno;
+}
 
 static void trace_init(void)
 {
-    g_trace = fopen("/mnt/sdcard/NTRACE.TXT", "a");
-    if (!g_trace) g_trace = fopen("/data/data/com.doomcam/NTRACE.TXT", "a");
-    if (g_trace) setvbuf(g_trace, NULL, _IONBF, 0);
+    dc_first = 1;
+    dc_trace("=== DOOMCAM BUILD 8 ===");
 }
 
-static void trace_s(const char *s)
-{
-    if (g_trace) { fprintf(g_trace, "%s\n", s); fflush(g_trace); }
-}
-
-#define TRACE(s) trace_s(s)
+#define TRACE(s) dc_trace(s)
 
 #define TAG "doomcam"
 
