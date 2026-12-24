@@ -25,7 +25,12 @@ LOCAL_C_INCLUDES := $(LOCAL_PATH)/$(DG)
 # Render at Doom's native 320x200 and let Canvas do the 2x scale during the
 # blit. doomgeneric's default 640x400 makes the C side software-scale every
 # frame, then we swizzle and upload 4x the pixels.
+# A7S (Android 2.3) bionic lacks the _FORTIFY_SOURCE _chk helpers (e.g.
+# __vsnprintf_chk), so NDK r16b's default FORTIFY makes libdoomcam.so fail to
+# load with "cannot locate '__vsnprintf_chk'". Disable FORTIFY so plain libc
+# functions (present on 2.3) are emitted instead.
 LOCAL_CFLAGS  := -DNORMALUNIX -DLINUX -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
+                 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
                  -O2 -ffast-math -fomit-frame-pointer -w
 LOCAL_ARM_MODE := arm
 LOCAL_LDLIBS  := -llog -ljnigraphics -lm
