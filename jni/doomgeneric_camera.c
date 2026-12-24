@@ -17,78 +17,38 @@
 #include <unistd.h>
 
 #include <fcntl.h>
-#include <signal.h>
-#include <ucontext.h>
+#include <errno.h>
 
 #include "doomgeneric/doomgeneric.h"
 
-// ---- crash diagnostics -----------------------------------------------------
-// The camera firmware has no logcat/tombstones, and the engine crashes hard
-// inside init with no readable trace. These helpers use ONLY raw syscalls
-// (open/write) -- never stdio -- so they stay valid even if stdout's FILE* is
-// corrupt (a suspected cross-firmware bionic __sF layout mismatch). Everything
-// is appended to /mnt/sdcard/DOOMTRACE.TXT, readable over Mass Storage.
-#define TRACE_PATH "/mnt/sdcard/DOOMTRACE.TXT"
+// ---- native trace (no stdio, no signals) -----------------------------------
+// The camera firmware has no logcat/tombstones. We trace startup with ONLY raw
+// syscalls (open/write) to an 8.3-safe filename (NTRACE.TXT) so it is actually
+// creatable on the card's FAT short-name path. No FILE*/stdout is touched.
+static int trace_fd = -1;
 
-static void craw(const char *msg)
+static void trace_init(void)
 {
-    int fd = open(TRACE_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
-    size_t n = 0; while (msg[n]) n++;
-    write(fd, msg, n);
-    write(fd, "\n", 1);
-    close(fd);
+    trace_fd = open("/mnt/sdcard/NTRACE.TXT", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (trace_fd < 0)
+        trace_fd = open("/data/data/com.doomcam/NTRACE.TXT", O_WRONLY | O_CREAT | O_APPEND, 0600);
 }
 
-static void craw_hex(const char *label, unsigned long v)
+static void trace_write(const char *s, unsigned int n)
 {
-    char buf[64]; int i = 0;
-    while (label[i] && i < 40) { buf[i] = label[i]; i++; }
-    buf[i++] = '0'; buf[i++] = 'x';
-    const char *hx = "0123456789abcdef";
-    for (int s = 28; s >= 0; s -= 4) buf[i++] = hx[(v >> s) & 0xf];
-    buf[i] = 0;
-    craw(buf);
-}
-
-static void crash_handler(int sig, siginfo_t *si, void *uc)
-{
-    craw("=== CRASH ===");
-    craw_hex("signal=", (unsigned long)sig);
-    craw_hex("fault_addr=", (unsigned long)(si ? si->si_addr : 0));
-    ucontext_t *u = (ucontext_t *)uc;
-    if (u) {
-        craw_hex("pc=", (unsigned long)u->uc_mcontext.arm_pc);
-        craw_hex("lr=", (unsigned long)u->uc_mcontext.arm_lr);
-        craw_hex("sp=", (unsigned long)u->uc_mcontext.arm_sp);
-    }
-    // dump /proc/self/maps so pc can be mapped back to libdoomcam.so + offset
-    int mf = open("/proc/self/maps", O_RDONLY);
-    if (mf >= 0) {
-        int tf = open(TRACE_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
-        if (tf >= 0) {
-            char b[1024]; int r;
-            craw("--- maps ---");
-            while ((r = read(mf, b, sizeof(b))) > 0) write(tf, b, r);
-            close(tf);
+    int saved = errno;
+    if (trace_fd >= 0) {
+        while (n > 0) {
+            ssize_t r = write(trace_fd, s, n);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            s += r; n -= (unsigned int)r;
         }
-        close(mf);
     }
-    _exit(42);
+    errno = saved;
 }
 
-static void install_crash_handler(void)
-{
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = crash_handler;
-    sa.sa_flags = SA_SIGINFO;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS,  &sa, NULL);
-    sigaction(SIGILL,  &sa, NULL);
-    sigaction(SIGABRT, &sa, NULL);
-}
+#define TRACE(s) trace_write(s "\n", sizeof(s "\n") - 1)
 
 #define TAG "doomcam"
 
@@ -172,35 +132,39 @@ int DG_GetKey(int *pressed, unsigned char *key)
 JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
                                            jstring jIwad, jstring jWork)
 {
-    craw("nativeCreate: enter");
-    install_crash_handler();
-    craw("nativeCreate: handler installed");
+    trace_init();
+    TRACE("N00 nativeCreate enter");
 
     const char *iwad = (*env)->GetStringUTFChars(env, jIwad, NULL);
+    if (!iwad) { TRACE("N01 IWAD JNI null"); return; }
+    TRACE("N01 IWAD ok");
     const char *work = (*env)->GetStringUTFChars(env, jWork, NULL);
+    if (!work) { TRACE("N02 WORK JNI null"); (*env)->ReleaseStringUTFChars(env, jIwad, iwad); return; }
+    TRACE("N02 WORK ok");
     char path[512];
-    craw("nativeCreate: got strings");
 
     // Doom writes default.cfg and savegames relative to $HOME / cwd.
-    setenv("HOME", work, 1);
-    if (chdir(work) != 0) LOGE("chdir(%s) failed", work);
-    craw("nativeCreate: setenv+chdir done");
+    if (setenv("HOME", work, 1) != 0) TRACE("N03 setenv failed");
+    TRACE("N03 setenv done");
+    if (chdir(work) != 0) TRACE("N04 chdir failed");
+    TRACE("N04 chdir done");
 
-    // Doom talks to stdout/stderr, which Android discards -- including the
-    // I_Error message that precedes exit(-1). Point both at a file on the card
-    // so failures leave a readable trace. Unbuffered, so nothing is lost when
-    // Doom calls exit() from inside I_Error.
+    // Redirect Doom's stdout/stderr to DOOMOUT.TXT at the FILE-DESCRIPTOR level
+    // (dup2) WITHOUT touching the stdout FILE* -- freopen(stdout) crashed on this
+    // firmware's bionic (suspected __sF layout mismatch). This still captures
+    // Doom's own init prints and any I_Error text.
     snprintf(path, sizeof(path), "%s/DOOMOUT.TXT", work);
-    craw("nativeCreate: before freopen(stdout)");
-    if (freopen(path, "w", stdout) != NULL) {
-        setvbuf(stdout, NULL, _IONBF, 0);
-        dup2(fileno(stdout), 2);          /* stderr -> same file */
-        LOGI("stdout/stderr -> %s", path);
-    } else {
-        LOGE("could not open %s", path);
+    {
+        int ofd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (ofd >= 0) {
+            if (ofd != 1) dup2(ofd, 1);
+            if (ofd != 2) dup2(ofd, 2);
+            if (ofd > 2) close(ofd);
+            TRACE("N05 stdout/stderr fd redirected");
+        } else {
+            TRACE("N05 open DOOMOUT failed");
+        }
     }
-    craw("nativeCreate: after freopen(stdout)");
-    atexit(on_doom_exit);
 
     // argv must outlive this call: doomgeneric keeps the pointers in myargv.
     static char *argv[5];
@@ -210,11 +174,10 @@ JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
     argv[3] = strdup("-nomusic");   // harmless; there is no music backend anyway
     argv[4] = NULL;
 
-    craw("nativeCreate: before doomgeneric_Create");
-    LOGI("doomgeneric_Create iwad=%s cwd=%s", iwad, work);
+    TRACE("N06 argv ready");
+    TRACE("N07 before doomgeneric_Create");
     doomgeneric_Create(4, argv);
-    LOGI("doomgeneric_Create returned");
-    craw("nativeCreate: after doomgeneric_Create (OK!)");
+    TRACE("N08 doomgeneric_Create returned (init OK)");
 
     (*env)->ReleaseStringUTFChars(env, jIwad, iwad);
     (*env)->ReleaseStringUTFChars(env, jWork, work);
