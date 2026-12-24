@@ -47,6 +47,7 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
     // Native lib is loaded in onCreate (inside try/catch) so a load failure is
     // logged to the internal dbg file instead of crashing class init silently.
     private volatile boolean nativeLoaded = false;
+    private volatile String loadError = null;
     private File dbgFile;
 
     private native void nativeCreate(String iwadPath, String workDir);
@@ -102,6 +103,7 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
             nativeLoaded = true;
             dbg("loadLibrary(doomcam) OK");
         } catch (Throwable t) {
+            loadError = t.toString();
             dbg("loadLibrary(doomcam) FAILED: " + t);
         }
         requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -306,15 +308,15 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (!work.exists() && !work.mkdirs()) log("WARN: could not create " + work);
             log("workdir: " + work.getAbsolutePath());
 
-            dbg("run: wad=" + wad.getAbsolutePath() + " work=" + work.getAbsolutePath());
+            log("nativeLoaded=" + nativeLoaded + (loadError != null ? " loadError=" + loadError : ""));
             if (!nativeLoaded) {
-                dbg("run: native lib not loaded, aborting");
-                fail("Native library failed to load.\nSee dbg.txt.");
+                log("ABORT: native lib not loaded");
+                fail("Native library failed to load:\n" + loadError);
                 return;
             }
-            dbg("run: calling nativeCreate...");
+            log("J1 calling nativeCreate");
             nativeCreate(wad.getAbsolutePath(), work.getAbsolutePath());
-            dbg("run: nativeCreate returned, entering loop");
+            log("J2 nativeCreate returned, entering loop");
             log("doom initialised, entering loop");
 
             long frames = 0, t0 = System.currentTimeMillis();
