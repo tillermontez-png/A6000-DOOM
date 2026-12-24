@@ -21,46 +21,81 @@
 
 #include "doomgeneric/doomgeneric.h"
 
-// ---- native trace (STDIO only, INTERNAL /data) -----------------------------
-// This stripped Sony bionic does NOT export the raw POSIX syscall wrappers
-// open()/read()/write()/close() as dynamic symbols, so importing them made the
-// .so fail to load. We trace using ONLY stdio (fopen/fprintf/fflush/fclose),
-// which IS exported and load-safe.
-//
-// Build #7 traced to the SD card and the file stayed empty even though the
-// engine reached nativeCreate: the card is a FUSE mount, so stdio data that
-// fflush reports as written is lost when the process crashes before the fuse
-// daemon syncs it. Build #8 therefore traces to the INTERNAL app data dir
-// (/data, a real ext partition) which survives a hard crash, and OPENS + CLOSES
-// the file on every line so each marker is durably on disk. Name is 8.3-safe.
-#define DC_TRACE_PRIMARY  "/data/data/com.doomcam/NTR8.TXT"
-#define DC_TRACE_FALLBACK "/mnt/sdcard/NTR8.TXT"
+// ---- Build 9: Java-backed native trace -------------------------------------
+// Builds #7/#8 proved native libc fopen-for-write does NOTHING in this app:
+// no trace file was ever created, on the card OR the internal /data partition,
+// even though nativeCreate was entered (Java logged "J1"). Meanwhile Java file
+// I/O to the card works fine (DOOMLOG). So we route native markers THROUGH JAVA:
+// dc_trace calls the static DoomActivity.nativeLog(String), which appends to the
+// card log. Valid ONLY on the render thread during nativeCreate() -- the cached
+// JNIEnv/class ref are live for the whole synchronous nativeCreate call chain
+// (doomgeneric_Create -> D_DoomMain -> ...). No native file I/O / printf here.
+static JNIEnv   *dc_env = NULL;
+static jclass    dc_cls = NULL;
+static jmethodID dc_mid = NULL;
 
-static int dc_first = 1;
-
-/* External linkage so instrumented doomgeneric sources can call it (build #9). */
-void dc_trace(const char *s)
+static int trace_init(JNIEnv *env)
 {
-    int saved_errno = errno;
-    FILE *f = fopen(DC_TRACE_PRIMARY, dc_first ? "w" : "a");
-    if (!f) f = fopen(DC_TRACE_FALLBACK, dc_first ? "w" : "a");
-    if (!f) {
-        __android_log_print(ANDROID_LOG_ERROR, "doomcam",
-                            "TRACE fopen failed errno=%d marker=%s", errno, s);
-        errno = saved_errno;
-        return;
+    jclass cls;
+    jmethodID mid;
+
+    dc_env = NULL;
+    dc_cls = NULL;
+    dc_mid = NULL;
+
+    cls = (*env)->FindClass(env, "com/doomcam/DoomActivity");
+    if (cls == NULL || (*env)->ExceptionCheck(env)) {
+        return 0;   // preserve exception for Java run() catch(Throwable)
     }
-    dc_first = 0;
-    fprintf(f, "%s\n", s);
-    fflush(f);
-    fclose(f);
-    errno = saved_errno;
+
+    mid = (*env)->GetStaticMethodID(env, cls, "nativeLog",
+                                    "(Ljava/lang/String;)V");
+    if (mid == NULL || (*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, cls);
+        return 0;
+    }
+
+    dc_cls = cls;
+    dc_mid = mid;
+    dc_env = env;
+    return 1;
 }
 
-static void trace_init(void)
+static void trace_end(void)
 {
-    dc_first = 1;
-    dc_trace("=== DOOMCAM BUILD 8 ===");
+    JNIEnv *env = dc_env;
+    jclass cls = dc_cls;
+    dc_env = NULL;
+    dc_cls = NULL;
+    dc_mid = NULL;
+    if (env != NULL && cls != NULL) {
+        (*env)->DeleteLocalRef(env, cls);
+    }
+}
+
+/* External linkage so instrumented doomgeneric sources can call it (build #10). */
+void dc_trace(const char *s)
+{
+    JNIEnv *env = dc_env;
+    jstring msg;
+
+    if (env == NULL || dc_cls == NULL || dc_mid == NULL || s == NULL) {
+        return;
+    }
+    if ((*env)->ExceptionCheck(env)) {
+        return;   // never swallow an existing engine/JNI exception
+    }
+
+    msg = (*env)->NewStringUTF(env, s);
+    if (msg == NULL || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        if (msg != NULL) (*env)->DeleteLocalRef(env, msg);
+        return;
+    }
+
+    (*env)->CallStaticVoidMethod(env, dc_cls, dc_mid, msg);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    (*env)->DeleteLocalRef(env, msg);
 }
 
 #define TRACE(s) dc_trace(s)
@@ -107,7 +142,15 @@ static volatile unsigned int s_qr = 0, s_qw = 0;
 
 // ---------------------------------------------------------------- DG_* hooks
 
-void DG_Init(void) { LOGI("DG_Init %dx%d", DOOMGENERIC_RESX, DOOMGENERIC_RESY); }
+void DG_Init(void)
+{
+    // Free checkpoint INSIDE doomgeneric_Create (called after M_FindResponseFile
+    // + the DG_ScreenBuffer malloc, just before D_DoomMain). Routed via Java.
+    TRACE("G00 DG_Init entered");
+    if (DG_ScreenBuffer == NULL) TRACE("G01 ScreenBuffer NULL");
+    else                         TRACE("G01 ScreenBuffer OK");
+    TRACE("G02 DG_Init returning");
+}
 
 /* Doom's I_Error path ends in exit(-1); make that visible in logcat too. */
 static void on_doom_exit(void)
@@ -147,43 +190,59 @@ int DG_GetKey(int *pressed, unsigned char *key)
 JNIEXPORT void JNICALL JNIFN(nativeCreate)(JNIEnv *env, jobject thiz,
                                            jstring jIwad, jstring jWork)
 {
-    trace_init();
-    TRACE("N00 nativeCreate enter");
+    const char *iwad = NULL;
+    const char *work = NULL;
+    static char *argv[5];   // must outlive this call: doomgeneric keeps myargv
+    (void)thiz;
 
-    const char *iwad = (*env)->GetStringUTFChars(env, jIwad, NULL);
-    if (!iwad) { TRACE("N01 IWAD JNI null"); return; }
+    // Set up the Java trace channel FIRST. If it fails, the pending exception
+    // is left for Java's run() catch(Throwable) to record in DOOMLOG.
+    if (!trace_init(env)) return;
+
+    TRACE("N00 BUILD 9 nativeCreate entered");
+
+    iwad = (*env)->GetStringUTFChars(env, jIwad, NULL);
+    if (!iwad) { TRACE("N01 IWAD JNI null"); goto cleanup; }
     TRACE("N01 IWAD ok");
-    const char *work = (*env)->GetStringUTFChars(env, jWork, NULL);
-    if (!work) { TRACE("N02 WORK JNI null"); (*env)->ReleaseStringUTFChars(env, jIwad, iwad); return; }
+
+    work = (*env)->GetStringUTFChars(env, jWork, NULL);
+    if (!work) { TRACE("N02 WORK JNI null"); goto cleanup; }
     TRACE("N02 WORK ok");
 
     // Doom writes default.cfg and savegames relative to $HOME / cwd.
-    if (setenv("HOME", work, 1) != 0) TRACE("N03 setenv failed");
-    TRACE("N03 setenv done");
-    if (chdir(work) != 0) TRACE("N04 chdir failed");
-    TRACE("N04 chdir done");
+    if (setenv("HOME", work, 1) != 0) TRACE("N03 setenv FAILED");
+    else                              TRACE("N03 setenv ok");
+    if (chdir(work) != 0)             TRACE("N04 chdir FAILED");
+    else                              TRACE("N04 chdir ok");
 
-    // NOTE: stdout/stderr redirection is SKIPPED. freopen(stdout) crashed this
-    // firmware's bionic, and the fd-level dup2 needs open() which this libc does
-    // not export (it makes the .so fail to load). Doom's own prints go to the
-    // default stdout (/dev/null on Android); we rely on our stdio NTRACE markers.
+    // stdout/stderr redirection stays SKIPPED (freopen/dup2 are unsafe/unexported).
     TRACE("N05 stdout redirect skipped");
 
-    // argv must outlive this call: doomgeneric keeps the pointers in myargv.
-    static char *argv[5];
     argv[0] = strdup("doom");
     argv[1] = strdup("-iwad");
     argv[2] = strdup(iwad);
     argv[3] = strdup("-nomusic");   // harmless; there is no music backend anyway
     argv[4] = NULL;
-
+    if (!argv[0] || !argv[1] || !argv[2] || !argv[3]) {
+        jclass oom;
+        TRACE("N06 strdup FAILED");
+        oom = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
+        if (oom != NULL) {
+            (*env)->ThrowNew(env, oom, "doom argv allocation failed");
+            (*env)->DeleteLocalRef(env, oom);
+        }
+        goto cleanup;
+    }
     TRACE("N06 argv ready");
+
     TRACE("N07 before doomgeneric_Create");
     doomgeneric_Create(4, argv);
     TRACE("N08 doomgeneric_Create returned (init OK)");
 
-    (*env)->ReleaseStringUTFChars(env, jIwad, iwad);
-    (*env)->ReleaseStringUTFChars(env, jWork, work);
+cleanup:
+    if (work != NULL) (*env)->ReleaseStringUTFChars(env, jWork, work);
+    if (iwad != NULL) (*env)->ReleaseStringUTFChars(env, jIwad, iwad);
+    trace_end();
 }
 
 JNIEXPORT void JNICALL JNIFN(nativeTick)(JNIEnv *env, jobject thiz)
