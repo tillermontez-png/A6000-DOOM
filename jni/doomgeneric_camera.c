@@ -20,6 +20,35 @@
 
 #include "doomgeneric/doomgeneric.h"
 
+// ---- bionic compat ---------------------------------------------------------
+// The A7S (Android 2.3) bionic libc does not export atof(); without it
+// libdoomcam.so fails to load ("cannot locate 'atof'"). Provide a small,
+// dependency-free implementation (no strtod) so the symbol resolves locally.
+double atof(const char *s)
+{
+    if (!s) return 0.0;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    int sign = 1;
+    if (*s == '-') { sign = -1; s++; } else if (*s == '+') { s++; }
+    double r = 0.0;
+    while (*s >= '0' && *s <= '9') { r = r * 10.0 + (*s - '0'); s++; }
+    if (*s == '.') {
+        s++;
+        double frac = 1.0;
+        while (*s >= '0' && *s <= '9') { frac *= 0.1; r += (*s - '0') * frac; s++; }
+    }
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        int esign = 1, e = 0;
+        if (*s == '-') { esign = -1; s++; } else if (*s == '+') s++;
+        while (*s >= '0' && *s <= '9') { e = e * 10 + (*s - '0'); s++; }
+        double p = 1.0;
+        while (e-- > 0) p *= 10.0;
+        if (esign < 0) r /= p; else r *= p;
+    }
+    return sign * r;
+}
+
 #define TAG "doomcam"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
