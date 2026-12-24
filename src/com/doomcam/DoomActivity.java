@@ -44,7 +44,10 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
         "/mnt/ext_card", "/mnt/card", "/storage/sdcard0", "/mnt/media_rw/sdcard"
     };
 
-    static { System.loadLibrary("doomcam"); }
+    // Native lib is loaded in onCreate (inside try/catch) so a load failure is
+    // logged to the internal dbg file instead of crashing class init silently.
+    private volatile boolean nativeLoaded = false;
+    private File dbgFile;
 
     private native void nativeCreate(String iwadPath, String workDir);
     private native void nativeTick();
@@ -92,6 +95,15 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
     @Override
     protected void onCreate(Bundle s) {
         super.onCreate(s);
+        try { dbgFile = new File(getFilesDir(), "dbg.txt"); } catch (Throwable ignored) { }
+        dbg("=== onCreate ===");
+        try {
+            System.loadLibrary("doomcam");
+            nativeLoaded = true;
+            dbg("loadLibrary(doomcam) OK");
+        } catch (Throwable t) {
+            dbg("loadLibrary(doomcam) FAILED: " + t);
+        }
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN
                            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -167,9 +179,22 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
         log(msg + "\n" + sw.toString());
     }
 
+    // Debug trace written to the app's internal files dir, readable over root
+    // telnet at /data/data/com.doomcam/files/dbg.txt. The camera firmware has no
+    // logcat/am/pm, so this is our only window into the startup sequence.
+    private void dbg(String msg) {
+        Log.i(TAG, msg);
+        if (dbgFile == null) return;
+        try {
+            FileWriter w = new FileWriter(dbgFile, true);
+            w.write(msg); w.write("\n"); w.close();
+        } catch (Throwable ignored) { }
+    }
+
     // ------------------------------------------------------------ lifecycle
 
     public void surfaceCreated(SurfaceHolder h) {
+        dbg("surfaceCreated");
         if (loop == null) { running = true; loop = new Thread(this, "doom"); loop.start(); }
     }
 
@@ -257,7 +282,9 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
 
     public void run() {
         try {
+            dbg("run: start, nativeLoaded=" + nativeLoaded);
             File card = findCard();
+            dbg("run: findCard -> " + (card == null ? "NULL" : card.getAbsolutePath()));
             if (card == null) {
                 fail("No writable memory card found.\nSee logcat for the paths tried.");
                 return;
@@ -279,7 +306,15 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
             if (!work.exists() && !work.mkdirs()) log("WARN: could not create " + work);
             log("workdir: " + work.getAbsolutePath());
 
+            dbg("run: wad=" + wad.getAbsolutePath() + " work=" + work.getAbsolutePath());
+            if (!nativeLoaded) {
+                dbg("run: native lib not loaded, aborting");
+                fail("Native library failed to load.\nSee dbg.txt.");
+                return;
+            }
+            dbg("run: calling nativeCreate...");
             nativeCreate(wad.getAbsolutePath(), work.getAbsolutePath());
+            dbg("run: nativeCreate returned, entering loop");
             log("doom initialised, entering loop");
 
             long frames = 0, t0 = System.currentTimeMillis();
@@ -318,6 +353,7 @@ public class DoomActivity extends Activity implements SurfaceHolder.Callback, Ru
                 }
             }
         } catch (Throwable t) {
+            dbg("run: EXCEPTION " + t);
             log("loop died", t);
             try { fail("Crashed:\n" + t); } catch (Throwable ignored) { }
         }
