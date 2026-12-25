@@ -29,10 +29,17 @@ LOCAL_C_INCLUDES := $(LOCAL_PATH)/$(DG)
 # __vsnprintf_chk), so NDK r16b's default FORTIFY makes libdoomcam.so fail to
 # load with "cannot locate '__vsnprintf_chk'". Disable FORTIFY so plain libc
 # functions (present on 2.3) are emitted instead.
+# The A7S CPU is ARMv7 WITHOUT NEON (cpuinfo Features: vfp vfpv3 vfpv3d16 vfpv4,
+# NO neon). The CI compiler is modern Clang, which defaults armeabi-v7a to NEON
+# and auto-vectorized e.g. D_BindVariables' key_multi_msgplayer stores into a
+# NEON VST1 -> SIGILL at startup. Force a NEON-less FPU (vfpv3-d16, matching the
+# CPU) so no NEON instruction can be emitted anywhere in the engine.
 LOCAL_CFLAGS  := -DNORMALUNIX -DLINUX -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
                  -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
-                 -O2 -ffast-math -fomit-frame-pointer -w
+                 -O2 -ffast-math -fomit-frame-pointer -w \
+                 -mfpu=vfpv3-d16
 LOCAL_ARM_MODE := arm
+LOCAL_ARM_NEON := false
 LOCAL_LDLIBS  := -llog -ljnigraphics -lm
 
 include $(BUILD_SHARED_LIBRARY)
