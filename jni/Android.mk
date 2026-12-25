@@ -34,12 +34,15 @@ LOCAL_C_INCLUDES := $(LOCAL_PATH)/$(DG)
 # and auto-vectorized e.g. D_BindVariables' key_multi_msgplayer stores into a
 # NEON VST1 -> SIGILL at startup. Force a NEON-less FPU (vfpv3-d16, matching the
 # CPU) so no NEON instruction can be emitted anywhere in the engine.
+# NDK 27 (the CI's compiler) refuses LOCAL_ARM_NEON:=false ("Building non-Neon
+# code is no longer supported"), so we suppress NEON purely via compiler flags:
+# target the CPU's actual FPU (vfpv3-d16, which has no NEON unit) and turn off the
+# auto-vectorizers, so Clang cannot emit NEON (VST1/VLD1 etc.) that SIGILLs here.
 LOCAL_CFLAGS  := -DNORMALUNIX -DLINUX -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 \
                  -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-stack-protector \
                  -O2 -ffast-math -fomit-frame-pointer -w \
-                 -mfpu=vfpv3-d16
+                 -mfpu=vfpv3-d16 -fno-vectorize -fno-slp-vectorize
 LOCAL_ARM_MODE := arm
-LOCAL_ARM_NEON := false
 LOCAL_LDLIBS  := -llog -ljnigraphics -lm
 
 include $(BUILD_SHARED_LIBRARY)
