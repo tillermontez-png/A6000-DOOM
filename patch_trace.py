@@ -173,4 +173,29 @@ except ValueError:
     print("WARN: could not locate I_Error anchor; i_system.c left unpatched")
     sys.exit(1)
 
-print("DoomCam build 11 instrumentation complete")
+# ---- Build #12: force scalar (non-NEON) stores for the chat keys + markers.
+# The A7S has no NEON; Clang vectorized these 4 stores into a NEON VST1 -> SIGILL.
+# -mfpu=vfpv3-d16 in Android.mk already removes NEON globally; `volatile` here is
+# belt-and-suspenders, and the markers confirm we pass the exact crash spot.
+d12 = read("d_main.c")
+old12 = """    key_multi_msgplayer[0] = HUSTR_KEYGREEN;
+    key_multi_msgplayer[1] = HUSTR_KEYINDIGO;
+    key_multi_msgplayer[2] = HUSTR_KEYBROWN;
+    key_multi_msgplayer[3] = HUSTR_KEYRED;"""
+new12 = """    dc_trace("> K12 chat keys");
+    {
+        volatile int *keys = key_multi_msgplayer;
+        keys[0] = HUSTR_KEYGREEN;  dc_trace("K12 green OK");
+        keys[1] = HUSTR_KEYINDIGO; dc_trace("K12 indigo OK");
+        keys[2] = HUSTR_KEYBROWN;  dc_trace("K12 brown OK");
+        keys[3] = HUSTR_KEYRED;    dc_trace("K12 red OK");
+    }
+    dc_trace("< K12 chat keys");"""
+if d12.count(old12) != 1:
+    print("WARN: K12 expected 1 block, got %d" % d12.count(old12))
+else:
+    d12 = d12.replace(old12, new12, 1)
+    (root / "d_main.c").write_text(d12, encoding="utf-8")
+    print("K12: scalar volatile chat key stores inserted")
+
+print("DoomCam build 12 instrumentation complete")
